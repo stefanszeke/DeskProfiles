@@ -18,6 +18,8 @@ public partial class MainWindow : Window
 {
     readonly Settings settings;
     HotkeyManager? hotkeys;
+    DesktopProfileIndicator? desktopIndicator;
+    DesktopProfileIndicator? indicatorTestWindow;
     Forms.NotifyIcon? tray;
     bool reallyExit;
     bool exitRestoreInProgress;
@@ -168,7 +170,23 @@ public partial class MainWindow : Window
         LayoutMigration.Migrate(settings);
         EnsureOriginalProfile();
         if (settings.Profiles.Count == 0) settings.Profiles.Add(new Profile());
-        if (!settings.Profiles.Any(p => p.Name == settings.ActiveProfile)) settings.ActiveProfile = settings.Profiles[0].Name;
+        // The recovery marker is processed first, before any managed Desktop is activated.
+        // The preference is separate from Windows auto-start and applies to manual launches too.
+        if (settings.StartOnOriginalDesktop)
+        {
+            var originalAtStartup = settings.Profiles.First(p => p.IsOriginalDesktop);
+            if (settings.ActiveProfile != originalAtStartup.Name)
+            {
+                settings.ActiveProfile = originalAtStartup.Name;
+                Store.Write(settings);
+            }
+            Diagnostics.Info("[STARTUP] Original Desktop requested by startup preference.");
+        }
+        else if (!settings.Profiles.Any(p => p.Name == settings.ActiveProfile))
+        {
+            settings.ActiveProfile = settings.Profiles.First(p => p.IsOriginalDesktop).Name;
+            Store.Write(settings);
+        }
         currentTopology = pendingTopology = Key();
         pendingSince = DateTime.UtcNow;
         ReloadProfiles(Active);
@@ -176,7 +194,8 @@ public partial class MainWindow : Window
         ShortcutSwitchingBox.IsChecked = settings.EnableShortcutVisibilitySwitching;
         FolderStagingBox.IsChecked = settings.UseFolderStaging;
         // On startup the recovery marker is handled first. Re-enable the user's saved
-        // whole-folder preference after the window and desktop observers are initialized.
+        // whole-folder preference with Original Desktop selected (never auto-activate
+        // the previous Games/Work profile).
         bool resumeWholeDesktop = settings.UseWholeDesktopFolders;
         WholeDesktopBox.IsChecked = false;
         if (resumeWholeDesktop)
@@ -187,6 +206,19 @@ public partial class MainWindow : Window
                 try { WholeDesktopBox.IsChecked = true; }
                 finally { resumingSavedWholeDesktop = false; }
             }), DispatcherPriority.Background);
+        DesktopIndicatorBox.IsChecked = settings.ShowDesktopProfileIndicator;
+        DesktopIndicatorClickableBox.IsChecked = settings.DesktopIndicatorClickable;
+        DesktopIndicatorTopmostBox.IsChecked = settings.DesktopIndicatorAlwaysOnTop;
+        try
+        {
+            if (StartupRegistration.RepairExistingRegistration())
+                Diagnostics.Info("[STARTUP] Repaired Windows startup registration to current portable executable.");
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Error("Unable to repair Windows startup registration", ex);
+        }
+        StartOnOriginalDesktopBox.IsChecked = settings.StartOnOriginalDesktop;
         StartWithWindowsBox.IsChecked = StartupRegistration.IsEnabled();
         AutoManageShortcutBox.IsChecked = settings.AutoManageNewShortcuts;
         loading = false;
@@ -196,7 +228,19 @@ public partial class MainWindow : Window
         monitorTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         monitorTimer.Tick += MonitorTimer_Tick;
         monitorTimer.Start();
-        Loaded += (_, _) => { InitializeTrayAndHotkeys(); try { InventoryDesktop(); RefreshShortcuts(); } catch (Exception ex) { Diagnostics.Error("Desktop inventory", ex); } StartShortcutWatcher(); StartDesktopReconciliation(); };
+        Loaded += (_, _) => { UpdateDesktopIndicator(); InitializeTrayAndHotkeys(); try { InventoryDesktop(); RefreshShortcuts(); } catch (Exception ex) { Diagnostics.Error("Desktop inventory", ex); } StartShortcutWatcher(); StartDesktopReconciliation(); };
+        Loaded += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (reallyExit || !settings.StartOnOriginalDesktop || !SystemProfile(Active)) return;
+            try
+            {
+                WallpaperService.RestoreOriginal(settings);
+                Diagnostics.Info("[STARTUP] Requested saved Original Desktop wallpaper.");
+            }
+            catch (Exception ex) { Diagnostics.Error("Original Desktop wallpaper at startup", ex); }
+            // Existing WholeDesktop_Changed startup resume restores its saved icon layout
+            // after Explorer populates the view; do not capture default positions here.
+        }), DispatcherPriority.Background);
         shortcutWatchTimer.Tick += NewShortcutTimer_Tick;
         shortcutReconcileTimer.Tick += (_, _) => ReconcileDesktopInventory();
     }
@@ -210,8 +254,186 @@ public partial class MainWindow : Window
         ShortcutsPage.Visibility = page == "shortcuts" ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    // RC6: The real filesystem is authoritative. The legacy managed-shortcut catalog is
+    // deliberately not used to populate this page and is retained for backward compatibility.
+    sealed class DesktopLocation
+    {
+        public string Name { get; init; } = "";
+        public string Path { get; init; } = "";
+        public bool IsPublic { get; init; }
+        public override string ToString() => Name;
+    }
+    sealed class DesktopFileRow
+    {
+        public string Name { get; init; } = "";
+        public string FullPath { get; init; } = "";
+        public string Kind { get; init; } = "";
+        public string Glyph { get; init; } = "";
+        public string Size { get; init; } = "";
+        public bool IsShortcut { get; init; }
+    }
+    bool loadingDesktopFiles;
+    DesktopLocation? DesktopFileSource => DesktopFilesSource.SelectedItem as DesktopLocation;
+    DesktopLocation? DesktopFileDestination => DesktopFilesDestination.SelectedItem as DesktopLocation;
+    static bool IsShortcutFile(string path) =>
+        string.Equals(System.IO.Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(System.IO.Path.GetExtension(path), ".url", StringComparison.OrdinalIgnoreCase);
+
+    void InitializeDesktopFileLocations()
+    {
+        loadingDesktopFiles = true;
+        try
+        {
+            string? previousSource = DesktopFileSource?.Path;
+            string? previousDest = DesktopFileDestination?.Path;
+            var locations = settings.Profiles.Select(p => new DesktopLocation
+            {
+                Name = p.Name,
+                Path = SystemProfile(p) ? WholeDesktopFolders.OriginalDesktopPath : WholeDesktopFolders.ProfileFolderForDisplay(p)
+            }).ToList();
+            locations.Add(new DesktopLocation
+            {
+                Name = "Public Desktop (shared across all profiles)",
+                Path = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+                IsPublic = true
+            });
+            DesktopFilesSource.ItemsSource = locations;
+            DesktopFilesDestination.ItemsSource = locations.Where(x => !x.IsPublic).ToList();
+            DesktopFilesSource.SelectedItem = locations.FirstOrDefault(x => string.Equals(x.Path, previousSource, StringComparison.OrdinalIgnoreCase))
+                ?? locations.FirstOrDefault(x => string.Equals(x.Name, settings.ActiveProfile, StringComparison.OrdinalIgnoreCase))
+                ?? locations[0];
+            DesktopFilesDestination.SelectedItem = DesktopFilesDestination.Items.Cast<DesktopLocation>()
+                .FirstOrDefault(x => string.Equals(x.Path, previousDest, StringComparison.OrdinalIgnoreCase))
+                ?? DesktopFilesDestination.Items.Cast<DesktopLocation>().FirstOrDefault(x => x.Name == "Games")
+                ?? DesktopFilesDestination.Items.Cast<DesktopLocation>().FirstOrDefault();
+        }
+        finally { loadingDesktopFiles = false; }
+        RefreshDesktopFiles();
+    }
+
+    void RefreshDesktopFiles()
+    {
+        if (loadingDesktopFiles) return;
+        DesktopFilesList.ItemsSource = null;
+        var source = DesktopFileSource;
+        if (source is null) { DesktopFilesStatus.Text = "Select a desktop folder."; return; }
+        try
+        {
+            var dir = new DirectoryInfo(source.Path);
+            if (!dir.Exists) { DesktopFilesStatus.Text = "Folder doesn't exist yet: " + source.Path; return; }
+            // Top-level items only. Do not traverse user folders, junctions, or symlinks.
+            var rows = dir.EnumerateFileSystemInfos().Select(item =>
+            {
+                bool folder = (item.Attributes & FileAttributes.Directory) != 0;
+                bool shortcut = !folder && IsShortcutFile(item.FullName);
+                var bytes = item is FileInfo file ? file.Length : 0;
+                return new DesktopFileRow
+                {
+                    Name = item.Name,
+                    FullPath = item.FullName,
+                    Kind = folder ? "Folder" : shortcut ? "Shortcut" : "File",
+                    Glyph = folder ? "▣" : shortcut ? "↗" : "▤",
+                    IsShortcut = shortcut,
+                    Size = folder ? "" : bytes < 1024 ? $"{bytes} B" : $"{bytes / 1024.0:0.#} KB"
+                };
+            }).OrderBy(x => x.Kind == "Folder" ? 0 : x.IsShortcut ? 1 : 2)
+              .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            DesktopFilesList.ItemsSource = rows;
+            DesktopFilesStatus.Text = $"{rows.Count} real item(s) in {source.Path}" +
+                (source.IsPublic ? "  ·  Public items are shared by Windows. Moving them can affect other users." : "");
+        }
+        catch (Exception ex) { DesktopFilesStatus.Text = "Unable to read folder: " + ex.Message; Diagnostics.Error("Desktop file inventory", ex); }
+        DesktopFilesList_Changed(null!, null!);
+    }
+    void DesktopFilesSource_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e) => RefreshDesktopFiles();
+    void DesktopFilesRefresh_Click(object sender, RoutedEventArgs e) => InitializeDesktopFileLocations();
+    void DesktopFilesOpen_Click(object sender, RoutedEventArgs e)
+    {
+        if (DesktopFileSource is { } source) OpenFolder(source.Path);
+    }
+    void DesktopFilesList_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        bool canTransfer = DesktopFilesList.SelectedItems.Cast<object>().OfType<DesktopFileRow>().Any() &&
+            DesktopFilesList.SelectedItems.Cast<object>().OfType<DesktopFileRow>().All(x => x.IsShortcut) &&
+            !switchingProfile;
+        DesktopFilesMoveButton.IsEnabled = canTransfer;
+        DesktopFilesCopyButton.IsEnabled = canTransfer;
+    }
+    void DesktopFilesMove_Click(object sender, RoutedEventArgs e) => TransferDesktopFiles(move: true);
+    void DesktopFilesCopy_Click(object sender, RoutedEventArgs e) => TransferDesktopFiles(move: false);
+
+    void TransferDesktopFiles(bool move)
+    {
+        var source = DesktopFileSource;
+        var target = DesktopFileDestination;
+        var selected = DesktopFilesList.SelectedItems.Cast<object>().OfType<DesktopFileRow>().ToList();
+        if (source == null || target == null || selected.Count == 0 || switchingProfile) return;
+        if (selected.Any(x => !x.IsShortcut))
+        {
+            System.Windows.MessageBox.Show("For safety, RC6 only moves or copies .lnk and .url shortcuts. Other files and folders remain untouched.");
+            return;
+        }
+        if (string.Equals(System.IO.Path.GetFullPath(source.Path).TrimEnd('\\'), System.IO.Path.GetFullPath(target.Path).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+        { System.Windows.MessageBox.Show("Choose a different destination profile."); return; }
+        if (source.IsPublic && move && System.Windows.MessageBox.Show(
+            "This shortcut is on Windows' Public Desktop. Moving it will remove it from other users' desktops too. Continue?",
+            "Shared Windows Desktop", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        // Legacy managed copies are still reconciled by the old engine. Until retired,
+        // prevent transfer of managed catalog entries that might be regenerated.
+        if (selected.Any(x => settings.ManagedShortcuts.Any(m => m.IsManaged &&
+            string.Equals(m.DesktopFileName, x.Name, StringComparison.OrdinalIgnoreCase))))
+        {
+            System.Windows.MessageBox.Show("One or more selected shortcuts are still controlled by the legacy manager. Their movement is blocked to avoid automatic recreation. Other shortcuts can be moved normally.");
+            return;
+        }
+        try
+        {
+            // Recheck all paths immediately before transfer; never overwrite any destination.
+            if (!Directory.Exists(source.Path) || !Directory.Exists(target.Path))
+                throw new IOException("Source or destination folder doesn't exist. No files changed.");
+            foreach (var item in selected)
+            {
+                if (!string.Equals(System.IO.Path.GetDirectoryName(item.FullPath), source.Path, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Item is outside the selected source folder: " + item.Name);
+                if (!File.Exists(item.FullPath)) throw new IOException("Source file is missing: " + item.Name);
+                var dest = System.IO.Path.Combine(target.Path, item.Name);
+                if (File.Exists(dest) || Directory.Exists(dest))
+                    throw new IOException("Destination already contains '" + item.Name + "'. No files overwritten.");
+            }
+            string verb = move ? "MOVE" : "COPY";
+            if (System.Windows.MessageBox.Show($"{verb} {selected.Count} shortcut(s)?\n\nFrom: {source.Name}\nTo: {target.Name}\n\nExisting destination files will never be overwritten.",
+                "Desktop file transfer", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+            int done = 0;
+            foreach (var item in selected)
+            {
+                var dest = System.IO.Path.Combine(target.Path, item.Name);
+                // Use no-overwrite filesystem operations; files remain in source on copy failure.
+                File.Copy(item.FullPath, dest, overwrite: false);
+                try
+                {
+                    var originalHash = System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(item.FullPath));
+                    var copiedHash = System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(dest));
+                    if (!originalHash.AsSpan().SequenceEqual(copiedHash))
+                        throw new IOException("Copy verification failed for " + item.Name + ". Source was preserved.");
+                    if (move) File.Delete(item.FullPath);
+                    done++;
+                }
+                catch { throw; /* Keep both files when verification or deletion fails. */ }
+            }
+            Log($"[DESKTOP FILES] {(move ? "Moved" : "Copied")} {done} shortcut(s): {source.Name} -> {target.Name}.");
+            RefreshDesktopFiles();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Error("Desktop file transfer", ex);
+            System.Windows.MessageBox.Show("Transfer stopped: " + ex.Message + "\n\nPreviously transferred items remain in their destination. Check both folders before retrying.",
+                "DeskProfiles", MessageBoxButton.OK, MessageBoxImage.Warning);
+            RefreshDesktopFiles();
+        }
+    }
+
     void SettingsPage_Click(object sender, RoutedEventArgs e) => ShowPage("settings");
-    void ShortcutsPage_Click(object sender, RoutedEventArgs e) { RefreshShortcuts(); ShowPage("shortcuts"); }
+    void ShortcutsPage_Click(object sender, RoutedEventArgs e) { ShowPage("shortcuts"); InitializeDesktopFileLocations(); }
     void ProfileList_PreviewMouseLeftButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         // SelectionChanged does not fire when the already-selected row is clicked again.
@@ -256,6 +478,8 @@ public partial class MainWindow : Window
         ProfileList.SelectedItem = ProfileList.Items.Cast<ProfileRow>().FirstOrDefault(r => ReferenceEquals(r.Profile, target))
             ?? ProfileList.Items.Cast<ProfileRow>().First();
         if (!loading) RefreshDetails();
+        desktopIndicator?.Refresh();
+        indicatorTestWindow?.Refresh();
     }
 
     void Persist() => Store.Write(settings);
@@ -271,7 +495,8 @@ public partial class MainWindow : Window
             $"‘{Active.Name}’ is currently active. Click Activate to use ‘{profile.Name}’.";
         ActivateButton.IsEnabled = !active && (!SystemProfile(profile) || settings.UseWholeDesktopFolders);
         RenameButton.IsEnabled = !SystemProfile(profile);
-        DeleteButton.IsEnabled = !SystemProfile(profile) && settings.Profiles.Count(p => !p.IsOriginalDesktop) > 1;
+        DeleteButton.IsEnabled = !SystemProfile(profile) && settings.Profiles.Count(p => !p.IsOriginalDesktop) > 1 && !switchingProfile;
+        OpenProfileFolderButton.IsEnabled = !SystemProfile(profile);
 
         SaveButton.IsEnabled = active;
         RestoreButton.IsEnabled = active && FindLayout(profile) != null;
@@ -1418,7 +1643,8 @@ public partial class MainWindow : Window
         if (name.Length == 0) return;
         if (settings.Profiles.Any(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
         { System.Windows.MessageBox.Show("Profile already exists."); return; }
-        var profile = new Profile { Name = name };
+        var profile = new Profile { Name = name, DesktopFolderId = Guid.NewGuid().ToString("N") };
+        profile.DesktopFolderPath = WholeDesktopFolders.NewProfilePath(profile.DesktopFolderId);
         settings.Profiles.Add(profile);
         try { Persist(); ReloadProfiles(profile); ShowPage("profiles"); Log($"Created '{name}'. Select Activate when ready."); }
         catch (Exception ex) { Error(ex); }
@@ -1476,6 +1702,7 @@ public partial class MainWindow : Window
                 if (before.Count == 0) throw new InvalidOperationException("Cannot capture desktop icon positions; switch cancelled.");
             }
             if (Key() != currentTopology) throw new InvalidOperationException("Monitor configuration is changing; please retry when it settles.");
+            AutoSaveOutgoingLayout("profile switch");
             settings.ActiveProfile = profile.Name;
             Persist();
             committed = true;
@@ -1676,31 +1903,121 @@ public partial class MainWindow : Window
         string previous = profile.Name;
         try
         {
+            // Pin the old profile folder before changing the profile name. Legacy builds
+            // derived its path from Name; renaming must never hide user-owned files.
+            var formerFolderId = profile.DesktopFolderId;
+            profile.DesktopFolderId = string.IsNullOrWhiteSpace(formerFolderId) ? WholeDesktopFolders.LegacyFolderId(previous) : formerFolderId;
             profile.Name = name;
             if (settings.ActiveProfile == previous) settings.ActiveProfile = name;
-            Persist(); ReloadProfiles(profile); Log($"Renamed '{previous}' to '{name}'.");
+            try { Persist(); }
+            catch { profile.Name = previous; profile.DesktopFolderId = formerFolderId; if (settings.ActiveProfile == name) settings.ActiveProfile = previous; throw; }
+            ReloadProfiles(profile); Log($"Renamed '{previous}' to '{name}' without moving its Desktop files.");
         }
         catch (Exception ex)
         { profile.Name = previous; if (settings.ActiveProfile == name) settings.ActiveProfile = previous; ReloadProfiles(profile); Error(ex); }
     }
 
-    void Delete_Click(object sender, RoutedEventArgs e)
+    void OpenProfileFolder_Click(object sender, RoutedEventArgs e)
     {
-        if (settings.Profiles.Count(p => !SystemProfile(p)) < 2) return;
+        if (!SystemProfile(Selected)) OpenFolder(WholeDesktopFolders.ProfileFolderForDisplay(Selected));
+    }
+
+    async void Delete_Click(object sender, RoutedEventArgs e)
+    {
+        if (switchingProfile || settings.Profiles.Count(p => !SystemProfile(p)) < 2) return;
         var profile = Selected;
         if (SystemProfile(profile)) return;
-        if (System.Windows.MessageBox.Show($"Delete profile '{profile.Name}' and its saved layouts?\n\nDesktop files and icons will NOT be deleted.",
-                "Delete profile", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        var folder = WholeDesktopFolders.ProfileFolderForDisplay(profile);
+        var containsFiles = Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any();
+        var message = $"Delete the profile '{profile.Name}' from DeskProfiles?\n\n" +
+            $"Desktop folder (WILL BE KEPT):\n{folder}\n\n" +
+            (containsFiles ? "This folder contains files or shortcuts. ALL CONTENTS WILL REMAIN ON DISK.\n\n" : "The folder will not be deleted.\n\n") +
+            "Saved layouts and profile settings will be removed from the active list. A recovery record will be saved. "+
+            "You can open the preserved folder with Explorer afterward.";
+        if (System.Windows.MessageBox.Show(message, "Preserve files and delete profile?", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+
+        // Never remove an active profile definition while Explorer is pointed at its
+        // Desktop. A failed switch must cancel deletion, not silently change metadata.
+        if (ReferenceEquals(profile, Active))
+        {
+            var original = settings.Profiles.FirstOrDefault(p => p.IsOriginalDesktop);
+            if (original == null) { Log("Cannot delete active profile: Original Desktop missing."); return; }
+            await ActivateProfileAsync(original);
+            if (ReferenceEquals(profile, Active))
+            {
+                Log("Profile deletion cancelled: switching to Original Desktop did not succeed.");
+                return;
+            }
+        }
+        if (switchingProfile) return;
         var oldActive = settings.ActiveProfile;
-        int index = settings.Profiles.IndexOf(profile);
+        var index = settings.Profiles.IndexOf(profile);
         try
         {
+            // Backup metadata *before* removing it. No profile folder is moved, cleaned,
+            // recursively traversed, or deleted by this operation.
+            var recordDir = Path.Combine(Store.DirectoryPath, "preserved-profiles");
+            Directory.CreateDirectory(recordDir);
+            var recordPath = Path.Combine(recordDir, DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fffffff") + "-" + Guid.NewGuid().ToString("N") + ".json");
+            var record = new { DeletedUtc = DateTime.UtcNow, Profile = profile, PreservedDesktopFolder = folder };
+            File.WriteAllText(recordPath, System.Text.Json.JsonSerializer.Serialize(record, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
             settings.Profiles.Remove(profile);
-            if (oldActive == profile.Name) settings.ActiveProfile = settings.Profiles[0].Name;
-            Persist(); hotkeys?.Sync(settings.Profiles); undo = null; ReloadProfiles(Active); Log($"Deleted profile '{profile.Name}' (saved layouts removed). Desktop files unchanged.");
+            Persist();
+            hotkeys?.Sync(settings.Profiles);
+            undo = null;
+            ReloadProfiles(Active);
+            Log($"Deleted profile definition '{profile.Name}'. Preserved folder: {folder}. Recovery record: {recordPath}");
+            if (System.Windows.MessageBox.Show($"Profile removed. Its Desktop files remain at:\n{folder}\n\nOpen that folder now?", "Profile files preserved", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
+                OpenFolder(folder);
         }
         catch (Exception ex)
-        { settings.Profiles.Insert(index, profile); settings.ActiveProfile = oldActive; ReloadProfiles(profile); Error(ex); }
+        {
+            if (!settings.Profiles.Contains(profile)) settings.Profiles.Insert(Math.Min(index, settings.Profiles.Count), profile);
+            settings.ActiveProfile = oldActive;
+            ReloadProfiles(profile);
+            Error(ex);
+        }
+    }
+
+    // Save the layout while the profile is still displayed, never after Explorer redirects.
+    // Only persist a verified inventory; transient empty Explorer views must not erase layouts.
+    void AutoSaveOutgoingLayout(string reason)
+    {
+        if (!settings.UseWholeDesktopFolders || Key() != currentTopology) return;
+        var profile = Active;
+        try
+        {
+            string expected = profile.IsOriginalDesktop
+                ? WholeDesktopFolders.OriginalDesktopPath
+                : WholeDesktopFolders.ProfilePath(profile);
+            string actual = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (!string.Equals(Path.GetFullPath(expected).TrimEnd('\\'), Path.GetFullPath(actual).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            {
+                Log($"[AUTO LAYOUT] Skipped {reason}: Windows Desktop does not match '{profile.Name}'.");
+                return;
+            }
+            var captured = DesktopIcons.Capture();
+            if (captured.Count == 0)
+            {
+                Log($"[AUTO LAYOUT] Skipped {reason}: Explorer returned no icons.");
+                return;
+            }
+            // Keep previously saved icons not currently visible (e.g. an unassigned shortcut).
+            // This prevents a partial Explorer enumeration from destroying those positions.
+            var old = FindExactLayout(profile);
+            var byId = old?.Icons.ToDictionary(i => i.Pidl, StringComparer.OrdinalIgnoreCase)
+                ?? new Dictionary<string, IconPosition>(StringComparer.OrdinalIgnoreCase);
+            foreach (var icon in captured) byId[icon.Pidl] = icon;
+            var layout = new Layout { MonitorKey = currentTopology, Icons = byId.Values.ToList() };
+            profile.Layouts[currentTopology] = layout;
+            Persist();
+            Log($"[AUTO LAYOUT] Saved '{profile.Name}' before {reason}: {captured.Count} visible icon(s), {layout.Icons.Count} total saved.");
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Error("Automatic layout save before " + reason, ex);
+            Log("[AUTO LAYOUT] Save skipped due to error: " + ex.Message);
+        }
     }
 
     void Save_Click(object sender, RoutedEventArgs e)
@@ -1750,6 +2067,20 @@ public partial class MainWindow : Window
         catch (Exception ex) { Error(ex); }
     }
 
+    void StartOnOriginalDesktop_Changed(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        settings.StartOnOriginalDesktop = StartOnOriginalDesktopBox.IsChecked == true;
+        try
+        {
+            Persist();
+            Log(settings.StartOnOriginalDesktop
+                ? "Next launch will start on Original Desktop."
+                : "Next launch will resume the last active profile.");
+        }
+        catch (Exception ex) { Error(ex); }
+    }
+
     void StartWithWindows_Changed(object sender, RoutedEventArgs e)
     {
         if (loading) return;
@@ -1761,7 +2092,10 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            StartWithWindowsBox.IsChecked = StartupRegistration.IsEnabled();
+            DesktopIndicatorBox.IsChecked = settings.ShowDesktopProfileIndicator;
+        DesktopIndicatorClickableBox.IsChecked = settings.DesktopIndicatorClickable;
+        DesktopIndicatorTopmostBox.IsChecked = settings.DesktopIndicatorAlwaysOnTop;
+        StartWithWindowsBox.IsChecked = StartupRegistration.IsEnabled();
             Error(ex);
         }
     }
@@ -1871,6 +2205,94 @@ public partial class MainWindow : Window
         catch (Exception ex) { Diagnostics.Error("Monitor transition stability restore", ex); }
     }
 
+    void DesktopIndicatorTest_Click(object sender, RoutedEventArgs e)
+    {
+        if (indicatorTestWindow != null)
+        {
+            indicatorTestWindow.Close();
+            indicatorTestWindow = null;
+            Diagnostics.Info("[INDICATOR] Standalone test closed.");
+            return;
+        }
+        try
+        {
+            Diagnostics.Info("[INDICATOR] Opening standalone test window.");
+            var window = new DesktopProfileIndicator(
+                () => settings.Profiles,
+                () => settings.ActiveProfile,
+                profile => { if (!switchingProfile && !reallyExit) ActivateProfile(profile); },
+                standaloneTest: true);
+            window.Closed += (_, _) => { if (ReferenceEquals(indicatorTestWindow, window)) indicatorTestWindow = null; };
+            indicatorTestWindow = window;
+            window.Show();
+        }
+        catch (Exception ex) { Diagnostics.Error("Standalone indicator test", ex); }
+    }
+
+    void DesktopIndicator_Changed(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        settings.ShowDesktopProfileIndicator = DesktopIndicatorBox.IsChecked == true;
+        try { Persist(); Diagnostics.Info("[INDICATOR] Show checkbox=" + settings.ShowDesktopProfileIndicator); UpdateDesktopIndicator(); }
+        catch (Exception ex) { Diagnostics.Error("Desktop indicator setting", ex); }
+    }
+
+    void DesktopIndicatorOptions_Changed(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        settings.DesktopIndicatorClickable = DesktopIndicatorClickableBox.IsChecked == true;
+        settings.DesktopIndicatorAlwaysOnTop = DesktopIndicatorTopmostBox.IsChecked == true;
+        try { Persist(); UpdateDesktopIndicator(); }
+        catch (Exception ex) { Diagnostics.Error("Desktop indicator options", ex); }
+    }
+
+    void UpdateDesktopIndicator()
+    {
+        if (reallyExit || !settings.ShowDesktopProfileIndicator)
+        {
+            desktopIndicator?.Close();
+            desktopIndicator = null;
+            return;
+        }
+        try
+        {
+            if (desktopIndicator == null)
+            {
+                desktopIndicator = new DesktopProfileIndicator(
+                    () => settings.Profiles,
+                    () => settings.ActiveProfile,
+                    profile => { if (!switchingProfile && !reallyExit) ActivateProfile(profile); });
+                desktopIndicator.Configure(settings.DesktopIndicatorClickable, settings.DesktopIndicatorAlwaysOnTop);
+                desktopIndicator.Show();
+                Diagnostics.Info("[INDICATOR] Checkbox enabled: desktop indicator shown.");
+            }
+            desktopIndicator.Configure(settings.DesktopIndicatorClickable, settings.DesktopIndicatorAlwaysOnTop);
+            desktopIndicator.Refresh();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Error("Desktop indicator prototype", ex);
+            desktopIndicator?.Close();
+            desktopIndicator = null;
+        }
+    }
+
+    static System.Drawing.Icon LoadDeskProfilesTrayIcon()
+    {
+        try
+        {
+            var uri = new Uri("pack://application:,,,/Assets/DeskProfiles.ico", UriKind.Absolute);
+            var resource = System.Windows.Application.GetResourceStream(uri);
+            if (resource != null)
+            {
+                using (resource.Stream)
+                    return new System.Drawing.Icon(resource.Stream);
+            }
+        }
+        catch (Exception ex) { Diagnostics.Error("Tray icon resource", ex); }
+        return System.Drawing.SystemIcons.Application;
+    }
+
     void InitializeTrayAndHotkeys()
     {
         try
@@ -1880,7 +2302,7 @@ public partial class MainWindow : Window
             tray = new Forms.NotifyIcon
             {
                 Text = "DeskProfiles",
-                Icon = System.Drawing.SystemIcons.Application,
+                Icon = LoadDeskProfilesTrayIcon(),
                 Visible = true,
                 ContextMenuStrip = new Forms.ContextMenuStrip()
             };
@@ -1929,6 +2351,10 @@ public partial class MainWindow : Window
         }
         // The switch loader is a standalone WPF Window. Hiding it is not enough:
         // WPF's default shutdown mode waits until *all* windows have closed.
+        desktopIndicator?.Close();
+        desktopIndicator = null;
+        indicatorTestWindow?.Close();
+        indicatorTestWindow = null;
         desktopWatcher?.Dispose();
         desktopWatcher = null;
         hotkeys?.Dispose();
@@ -1958,6 +2384,8 @@ public partial class MainWindow : Window
         shortcutWatchTimer.Stop();
         shortcutReconcileTimer.Stop();
         var original = settings.Profiles.FirstOrDefault(p => p.IsOriginalDesktop);
+        // Capture the active desktop while Windows still points to it.
+        AutoSaveOutgoingLayout("application exit");
         var layout = original == null ? null : FindLayout(original);
         try
         {

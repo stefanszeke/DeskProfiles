@@ -12,6 +12,8 @@ internal static class WholeDesktopFolders
 {
     private static readonly Guid DesktopId = new("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
     private static readonly string Root = Path.Combine(Store.DirectoryPath, "whole-desktop-experiment");
+    private static readonly string DocumentsRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "DeskProfiles Desktops", "Profiles");
+    private static bool Under(string path, string root) => Path.GetFullPath(path).StartsWith(Path.GetFullPath(root).TrimEnd('\\') + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     private static readonly string StateFile = Path.Combine(Root, "recovery.json");
     private sealed class State { public string OriginalDesktop { get; set; } = ""; public string LastTarget { get; set; } = ""; }
 
@@ -38,8 +40,27 @@ internal static class WholeDesktopFolders
         if (!Same(GetPath(), path)) throw new IOException("Windows did not accept the Desktop path: " + path);
     }
     private static bool Same(string a, string b) => string.Equals(Path.GetFullPath(a).TrimEnd('\\'), Path.GetFullPath(b).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
-    private static bool OurTarget(string path) => Path.GetFullPath(path).StartsWith(Path.GetFullPath(Root).TrimEnd('\\') + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-    private static string ProfilePath(Profile profile) => Path.Combine(Root, "profiles", Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(profile.Name))).Substring(0, 20));
+    private static bool OurTarget(string path) => Under(path, Path.Combine(Root, "profiles")) || Under(path, DocumentsRoot);
+    internal static string LegacyFolderId(string profileName) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(profileName))).Substring(0, 20);
+    // Existing profiles retain their original name-derived folder. New/renamed profiles
+    // get a stable folder ID so renaming cannot strand their files.
+    internal static string ProfilePath(Profile profile)
+    {
+        if (!string.IsNullOrWhiteSpace(profile.DesktopFolderPath))
+        {
+            var resolved = Path.GetFullPath(profile.DesktopFolderPath);
+            if (!Under(resolved, DocumentsRoot) && !Under(resolved, Path.Combine(Root, "profiles")))
+                throw new IOException("Desktop profile path is outside approved storage: " + resolved);
+            return resolved;
+        }
+        // Backward compatibility: old profiles are not moved until the user performs the
+        // explicit verified migration. New profiles are created in Documents.
+        var folderId = string.IsNullOrWhiteSpace(profile.DesktopFolderId) ? LegacyFolderId(profile.Name) : profile.DesktopFolderId;
+        return Path.Combine(Root, "profiles", folderId);
+    }
+    internal static string NewProfilePath(string id) => Path.Combine(DocumentsRoot, id);
+    public static string ProfileFolderForDisplay(Profile profile) => ProfilePath(profile);
+
     private static State? Read() => File.Exists(StateFile) ? JsonSerializer.Deserialize<State>(File.ReadAllText(StateFile)) : null;
     private static void Save(State value)
     {

@@ -68,3 +68,7 @@ settings.local.json
 
 # Deployment archives
 *.zip
+
+# Generated release packages
+**/dist/
+**/publish/

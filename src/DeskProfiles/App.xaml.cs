@@ -45,7 +45,7 @@ public partial class App : System.Windows.Application
         }
 
         DispatcherUnhandledException += OnUnhandledException;
-        Diagnostics.Info("Application starting, version 0.2.2; single-instance lock acquired");
+        Diagnostics.Info($"Application starting, version {typeof(App).Assembly.GetName().Version}; single-instance lock acquired");
         base.OnStartup(e);
         // Only the process that acquired the mutex may construct MainWindow.
         // Its constructor calls RecoverAtStartup(), which can redirect the actual
